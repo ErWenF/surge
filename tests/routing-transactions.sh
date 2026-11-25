@@ -58,3 +58,40 @@ jq -e '.routing_rules | all(.domains != "new.example")' "$DB_FILE" >/dev/null
 _apply_routing_change db_clear_routing_rules
 jq -e '.routing_rules == []' "$DB_FILE" >/dev/null
 echo 'PASS add/delete/clear apply consistently and keep inactive core stopped and user traffic intact'
+
+db_add_routing_rule all direct '' as_is
+db_add_routing_rule openai direct '' as_is
+db_add_routing_rule custom warp a.example as_is
+db_add_routing_rule custom warp b.example as_is
+db_add_routing_rule openai warp '' as_is
+jq -e '[.routing_rules[] | .type] == ["custom","custom","openai","all"] and
+    ([.routing_rules[] | select(.type=="custom") | .id] | unique | length)==2 and
+    (.routing_rules[] | select(.type=="openai") | .outbound)=="warp"' "$DB_FILE" >/dev/null
+_header() { :; }
+_pause() { :; }
+_db_apply '(.routing_rules[] | select(.type=="custom") | .id)="custom_legacy"'
+_del_routing_rule <<< 02 > /dev/null
+jq -e '[.routing_rules[] | select(.type=="custom") | .domains] == ["b.example"]' "$DB_FILE" >/dev/null
+echo 'PASS preset replacement, catch-all priority, unique IDs and deletion of one legacy duplicate from the menu'
+
+touch "$FAIL_SECOND_CHECK"
+if _add_routing_rule <<< b > "$fixture/ad-result"; then exit 1; fi
+jq -e 'all(.routing_rules[]; .type != "ads")' "$DB_FILE" >/dev/null
+if grep -q '已添加规则' "$fixture/ad-result"; then exit 1; fi
+rm "$FAIL_SECOND_CHECK"
+_db_apply '.chain_proxy.nodes=[{name:"node",type:"socks",server:"localhost",via_warp:true}]'
+db_get_warp_mode() { echo wgcf; }
+_select_outbound() {
+    if [[ "$1" == *IPv4* ]]; then echo direct; else return 1; fi
+}
+before=$(db_get_routing_rules)
+if setup_warp_ipv6_chain <<< $'1\n1\n2' > /dev/null; then exit 1; fi
+[[ $(db_get_routing_rules) == "$before" ]]
+_select_outbound() { if [[ "$1" == *IPv4* ]]; then echo direct; else echo warp; fi; }
+touch "$FAIL_SECOND_CHECK"
+if setup_warp_ipv6_chain <<< $'1\n1\n2' > /dev/null; then exit 1; fi
+[[ $(db_get_routing_rules) == "$before" ]]
+rm "$FAIL_SECOND_CHECK"
+setup_warp_ipv6_chain <<< $'1\n1\n2' > /dev/null
+jq -e '[.routing_rules[] | [.ip_version,.outbound]] == [["ipv4_only","direct"],["ipv6_only","warp"]]' "$DB_FILE" >/dev/null
+echo 'PASS ad blocking and dual-stack wizard preserve prior rules on cancellation or failed validation'

@@ -35,3 +35,21 @@ curl() {
 }
 [[ $(_get_previous_stable_script_release 3.7.3) == '3.7.2|v3.7.2' ]]
 echo 'PASS fork update source, main version priority, and tag rollback fallback'
+
+load_function _fetch_script_tmp
+SCRIPT_RAW_URL=https://example.invalid/script
+_err() { :; }
+_verify_script_blob() { [[ $(cat "$1") == verified ]]; }
+curl() {
+    case "${@: -1}" in
+        "$SCRIPT_RAW_URL") printf 'old' > "${@: -2:1}" ;;
+        "$SCRIPT_RAW_URL"?refresh=*) printf '%s' "$retried" > "${@: -2:1}" ;;
+        *) return 1 ;;
+    esac
+}
+retried=verified
+candidate=$(TMPDIR="$fixture" _fetch_script_tmp 10 60)
+[[ $(cat "$candidate") == verified ]]
+retried=bad
+if TMPDIR="$fixture" _fetch_script_tmp >/dev/null; then exit 1; fi
+echo 'PASS stale CDN bodies are retried once and verification remains mandatory'

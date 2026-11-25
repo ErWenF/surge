@@ -37,3 +37,9 @@ _with_db_lock fail_transaction || rc=$?
 [[ "$rc" == 9 && ! -d "$CFG/.db.lock.d" ]]
 _db_apply '.lock_reusable=true'
 echo 'PASS failed transaction preserves exit status and leaves reusable lock'
+cp "$DB_FILE" "$fixture/good-db"
+for filter in empty null '[]' '., .'; do
+    if _db_apply "$filter"; then exit 1; fi
+    cmp "$fixture/good-db" "$DB_FILE"
+done
+echo 'PASS an empty, non-object or multiple-result mutation preserves the original database'

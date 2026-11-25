@@ -72,6 +72,19 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 )
 
 (
+    curl() {
+        [[ "$1" == -qfsS && "$2" == --noproxy && -z "$3" &&
+           " $* " == *' --socks5-hostname 127.0.0.1:1080 '* ]] || return 1
+        [[ "$test_http" == ok ]] || return 22
+        echo 0.125
+    }
+    test_http=ok
+    [[ $(NO_PROXY='*' _measure_probe_latency 1080) == 125 ]] || fail '测速必须经过指定代理'
+    test_http=fail
+    if _measure_probe_latency 1080 >/dev/null; then fail 'HTTP 错误不应作为延迟样本'; fi
+)
+
+(
     _quality_http() {
         case "${2}:${3:-}" in
             https://my.ippure.com/v1/info:-4) echo '{"ip":"192.0.2.12","fraudScore":13}' ;;

@@ -9,9 +9,9 @@ _line() { :; }
 _info() { printf '%s\n' "$*"; }
 _ok() { printf '%s\n' "$*"; }
 # Both script destinations are private files; never replace the test or live script.
-eval "$(declare -f perform_script_update | sed "s|/usr/local/bin/vless-server.sh|$fixture/system-script|g")"
+eval "$(declare -f _install_script_candidate | sed "s|/usr/local/bin/vless-server.sh|$fixture/system-script|g")"
 readlink() { if [[ "$2" == "$0" ]]; then echo "$fixture/current-script"; else command readlink "$@"; fi; }
-printf '#!/bin/bash\nreadonly VERSION="3.7.6"\n' > "$fixture/current-script"
+printf '#!/bin/bash\nreadonly VERSION="%s"\n' "$VERSION" > "$fixture/current-script"
 cp "$fixture/current-script" "$fixture/system-script"
 cp "$fixture/current-script" "$fixture/original-script"
 cp "$DB_FILE" "$fixture/original-db"
@@ -35,6 +35,10 @@ grep -q "最新版本:.*$next_version" "$fixture/output"
 [[ $(cat "$fixture/requests") == '10 60' ]]
 cmp "$fixture/current-script" "$fixture/original-script"
 ! find "$fixture" -name 'download.*' -print -quit | grep -q .
+(perform_script_update </dev/null) > "$fixture/output"
+cmp "$fixture/current-script" "$fixture/original-script"
+[[ ! -e "$CFG/script-backups/previous" ]]
+do_update </dev/null > "$fixture/output"
 remote="$later_version"
 perform_script_update <<< n > "$fixture/output"
 grep -q "最新版本:.*$later_version" "$fixture/output"
@@ -116,9 +120,37 @@ cmp "$DB_FILE" "$fixture/original-db"
 echo 'PASS confirmed update installs the same verified candidate with a valid old-script backup and unchanged node database'
 
 # Follow an existing system-script symlink without replacing the link itself.
+if (perform_script_update <<< y) > "$fixture/output" 2>&1; then exit 1; fi
+cmp "$(cat "$CFG/script-backups/previous")" "$fixture/original-script"
+cp "$fixture/original-script" "$fixture/current-script"
 mv "$fixture/system-script" "$fixture/system-target"
 ln -s "$fixture/system-target" "$fixture/system-script"
 (perform_script_update <<< y) > "$fixture/output"
 [[ -L "$fixture/system-script" ]]
 cmp "$fixture/current-script" "$fixture/system-target"
 echo 'PASS system destination symlink remains intact after update'
+
+cp "$fixture/original-script" "$fixture/current-script"
+cp "$fixture/original-system" "$fixture/system-target"
+cp "$CFG/script-backups/previous" "$fixture/pointer-before"
+_get_previous_stable_script_release() { echo '3.7.1|v3.7.1'; }
+_fetch_script_release_tmp() {
+    local file
+    file=$(mktemp "$fixture/rollback.XXXXXX")
+    printf '#!/bin/bash\nreadonly VERSION="3.7.1"\n' > "$file"
+    echo "$file"
+}
+mv() {
+    [[ "${@: -2:1}" != */.vless-update-new.* || "${@: -1}" != "$fixture/system-target" ]] || return 1
+    command mv "$@"
+}
+if (rollback_script_version <<< y) > "$fixture/output" 2>&1; then exit 1; fi
+cmp "$CFG/script-backups/previous" "$fixture/pointer-before"
+cmp "$fixture/current-script" "$fixture/original-script"
+cmp "$fixture/system-target" "$fixture/original-system"
+unset -f mv
+(rollback_script_version <<< y) > "$fixture/output"
+[[ $(_extract_script_version "$fixture/current-script") == 3.7.1 && -L "$fixture/system-script" ]]
+cmp "$fixture/current-script" "$fixture/system-target"
+cmp "$(cat "$CFG/script-backups/previous")" "$fixture/original-script"
+echo 'PASS rollback preserves both targets on failure and follows the system symlink on success'

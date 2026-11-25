@@ -327,7 +327,7 @@ _db_touch() {
     # Alpine busybox date 不支持 -Iseconds，使用兼容格式
     now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
     tmp=$(mktemp "${DB_FILE}.touch.XXXXXX") || { _db_lock_release; return 1; }
-    if jq --arg t "$now" '.meta.updated=$t' "$DB_FILE" >"$tmp"; then
+    if jq -se --arg t "$now" 'select(length==1) | .[0] | objects | .meta.updated=$t' "$DB_FILE" >"$tmp"; then
         if chmod 600 "$tmp" && mv "$tmp" "$DB_FILE"; then
             _db_lock_release
             return 0
@@ -350,7 +350,7 @@ _db_apply() { # _db_apply [jq args...] 'filter'
     final=$(mktemp "${DB_FILE}.final.XXXXXX") || { rm -f "$tmp"; _db_lock_release; return 1; }
     now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
     if jq "$@" "$DB_FILE" >"$tmp" 2>/dev/null &&
-       jq --arg t "$now" '.meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
+       jq -se --arg t "$now" 'select(length==1) | .[0] | objects | .meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
        chmod 600 "$final" && mv "$final" "$DB_FILE"; then
         rm -f "$tmp"
         _db_lock_release
@@ -10562,22 +10562,21 @@ _fetch_script_tmp() {
     local connect_timeout="${1:-10}"
     local max_time="${2:-}"
     local tmp_file
+    local -a options=(-fsSL --connect-timeout "$connect_timeout")
+    [[ -z "$max_time" ]] || options+=(--max-time "$max_time")
     tmp_file=$(mktemp 2>/dev/null) || return 1
-    if [[ -n "$max_time" ]]; then
-        if ! curl -sL --connect-timeout "$connect_timeout" --max-time "$max_time" -o "$tmp_file" "$SCRIPT_RAW_URL"; then
-            rm -f "$tmp_file"
-            return 1
-        fi
-    else
-        if ! curl -sL --connect-timeout "$connect_timeout" -o "$tmp_file" "$SCRIPT_RAW_URL"; then
-            rm -f "$tmp_file"
-            return 1
-        fi
+    if ! curl "${options[@]}" -o "$tmp_file" "$SCRIPT_RAW_URL"; then
+        rm -f "$tmp_file"
+        return 1
     fi
     if ! _verify_script_blob "$tmp_file"; then
-        rm -f "$tmp_file"
-        _err "脚本下载内容与 GitHub 仓库 blob 校验不一致" >&2
-        return 1
+        # 分支刚更新时，raw CDN 可能仍返回旧内容。重新取一次后仍须通过完整校验。
+        if ! curl "${options[@]}" -o "$tmp_file" "${SCRIPT_RAW_URL}?refresh=$(date +%s)" ||
+           ! _verify_script_blob "$tmp_file"; then
+            rm -f "$tmp_file"
+            _err "脚本下载或 GitHub blob 校验失败" >&2
+            return 1
+        fi
     fi
     echo "$tmp_file"
 }
@@ -17422,7 +17421,7 @@ declare -A ROUTING_PRESET_NAMES=(
 db_add_routing_rule() {
     local rule_type="$1"    # openai, netflix, custom, all
     local outbound="$2"     # 出口标识: direct, warp, chain:节点名
-    local domains="$3"      # 自定义域名 (仅 custom 类型)
+    local domains="${3:-}"  # 自定义域名 (仅 custom 类型)
     
     [[ ! -f "$DB_FILE" ]] && init_db
 
@@ -17430,14 +17429,11 @@ db_add_routing_rule() {
     local ip_version="${4:-prefer_ipv4}"
     
     # 生成规则 ID
-    local rule_id="${rule_type}_$(date +%s)"
-    if [[ "$rule_type" != "custom" ]]; then
-        if [[ "$rule_type" == "all" ]]; then
-            rule_id="all_${ip_version}"
-        else
-            rule_id="$rule_type"
-        fi
-    fi
+    local rule_id="$rule_type"
+    case "$rule_type" in
+        custom) rule_id=$(gen_uuid) || return 1; rule_id="custom_$rule_id" ;;
+        all) rule_id="all_${ip_version}" ;;
+    esac
     
     # 获取域名
     local rule_domains="$domains"
@@ -17449,46 +17445,12 @@ db_add_routing_rule() {
     # 3. 预设规则 (openai, netflix 等)
     # 4. all 规则 - 最低优先级
     
-    if [[ "$rule_type" == "custom" ]]; then
-        if [[ "$outbound" == "direct" ]]; then
-            # 直连的 custom 规则插入到最开头
-            _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-                '.routing_rules = ([{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] + (.routing_rules // []))'
-        else
-            # 非直连的 custom 规则插入到直连规则之后
-            _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-                '.routing_rules = (
-                    ((.routing_rules // []) | map(select(.outbound == "direct"))) + 
-                    [{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] +
-                    ((.routing_rules // []) | map(select(.outbound != "direct")))
-                )'
-        fi
-    elif [[ "$rule_type" == "all" ]]; then
-        # all 规则追加到末尾，优先级最低
-        _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-            '.routing_rules = (
-                ((.routing_rules // []) | map(select(.type != $type or ((.ip_version // "prefer_ipv4") != $ip_ver))))
-            ) + [{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}]'
-    else
-        # 预设规则：删除同类型旧规则
-        if [[ "$outbound" == "direct" ]]; then
-            # 直连的预设规则插入到最开头
-            _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-                '.routing_rules = (
-                    [{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] +
-                    ((.routing_rules // []) | map(select(.type != $type)))
-                )'
-        else
-            # 非直连的预设规则：插入到直连和 custom 规则之后
-            _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" \
-                '.routing_rules = (
-                    ((.routing_rules // []) | map(select(.outbound == "direct"))) + 
-                    ((.routing_rules // []) | map(select(.type == "custom" and .outbound != "direct"))) + 
-                    [{id: $id, type: $type, outbound: $out, domains: $domains, ip_version: $ip_ver}] +
-                    ((.routing_rules // []) | map(select(.type != "custom" and .type != $type and .outbound != "direct")))
-                )'
-        fi
-    fi
+    _db_apply --arg id "$rule_id" --arg type "$rule_type" --arg out "$outbound" --arg domains "$rule_domains" --arg ip_ver "$ip_version" '
+        def priority: if .type=="all" then 3 elif .outbound=="direct" then 0 elif .type=="custom" then 1 else 2 end;
+        {id:$id, type:$type, outbound:$out, domains:$domains, ip_version:$ip_ver} as $new |
+        .routing_rules |= ((. // []) | map(select(
+            $type=="custom" or .type!=$type or ($type=="all" and (.ip_version // "prefer_ipv4")!=$ip_ver)
+        )) | (if $type=="all" then . + [$new] else [$new] + . end) | sort_by(priority))'
 }
 
 # 数据库：删除分流规则 (支持按 id 或 type 删除)
@@ -17501,6 +17463,10 @@ db_del_routing_rule() {
     if [[ "$mode" == "by_type" ]]; then
         # 按 type 删除 (删除所有同类型规则)
         _db_apply --arg type "$identifier" '.routing_rules = [.routing_rules[]? | select(.type != $type)]'
+    elif [[ "$mode" == by_record ]]; then
+        _db_apply --argjson rule "$identifier" '
+            (.routing_rules | index([$rule])) as $i |
+            if $i == null then error("rule changed") else del(.routing_rules[$i]) end'
     else
         # 按 id 删除 (只删除单个规则)
         _db_apply --arg id "$identifier" '.routing_rules = [.routing_rules[]? | select(.id != $id)]'
@@ -17535,6 +17501,15 @@ db_has_routing_rule_by_type_and_ip_version() {
 db_clear_routing_rules() {
     [[ ! -f "$DB_FILE" ]] && return
     _db_apply '.routing_rules = []'
+}
+
+# 向导收齐两个出口后，一次替换全局规则。
+_replace_default_routes() {
+    local v4="$1" v6="${2:-}"
+    _db_apply --arg v4 "$v4" --arg v6 "$v6" '
+        def route($out; $family): {id:("all_"+$family),type:"all",outbound:$out,domains:"",ip_version:$family};
+        .routing_rules = (if $v6=="" then [route($v4;"as_is")]
+                          else [route($v4;"ipv4_only"),route($v6;"ipv6_only")] end)'
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -19650,10 +19625,8 @@ _add_routing_rule() {
     
     # 广告屏蔽规则直接使用 block 出口，不需要选择
     if [[ "$rule_type" == "ads" ]]; then
-        db_add_routing_rule "$rule_type" "block"
+        _apply_routing_change db_add_routing_rule "$rule_type" block "" || { _pause; return 1; }
         _ok "已添加规则: 广告屏蔽 → 拦截"
-        _info "更新代理配置..."
-        _regenerate_proxy_configs
         _ok "配置已更新"
         _pause
         return
@@ -19747,10 +19720,9 @@ _del_routing_rule() {
     
     # 显示规则列表
     local idx=1
-    local rule_ids=()
+    local -a records=()
     while IFS= read -r rule; do
         [[ -z "$rule" ]] && continue
-        local rule_id=$(echo "$rule" | jq -r '.id')
         local rule_type=$(echo "$rule" | jq -r '.type')
         local outbound=$(echo "$rule" | jq -r '.outbound')
         local domains=$(echo "$rule" | jq -r '.domains // ""')
@@ -19782,16 +19754,16 @@ _del_routing_rule() {
         fi
         
         echo -e "  ${G}${idx})${NC} ${rule_name} → ${outbound_name}${ip_mark}"
-        rule_ids+=("$rule_id")
+        records+=("$rule")
         ((idx++))
     done < <(echo "$rules" | jq -c '.[]')
     
     echo ""
-    read -rp "  输入序号删除 (0 返回): " del_choice
+    local del_choice
+    read -rp "  输入序号删除 (0 返回): " del_choice || return 0
     
-    if [[ "$del_choice" =~ ^[0-9]+$ ]] && [[ "$del_choice" -ge 1 && "$del_choice" -le ${#rule_ids[@]} ]]; then
-        local del_id="${rule_ids[$((del_choice-1))]}"
-        if _apply_routing_change db_del_routing_rule "$del_id"; then
+    if [[ "$del_choice" =~ ^[0-9]+$ ]] && (( 10#$del_choice >= 1 && 10#$del_choice <= ${#records[@]} )); then
+        if _apply_routing_change db_del_routing_rule "${records[$((10#$del_choice-1))]}" by_record; then
             _ok "已删除规则"
         else
             _pause
@@ -19804,7 +19776,7 @@ _del_routing_rule() {
 # Save the database before mutation and validate both cores before restarting.
 _apply_routing_change() {
     if [[ "${DB_LOCK_OWNER:-}" != "$BASHPID" ]]; then _with_db_lock _apply_routing_change "$@"; return $?; fi
-    case "$1" in db_add_routing_rule|db_del_routing_rule|db_clear_routing_rules) ;; *) return 1 ;; esac
+    case "$1" in db_add_routing_rule|db_del_routing_rule|db_clear_routing_rules|_replace_default_routes) ;; *) return 1 ;; esac
     local core backup core_backup config service staged failed='' rollback_failed=0
     local -a cores=() backups=() touched=()
     [[ -z "$(get_xray_protocols)" ]] || cores+=(xray)
@@ -20130,7 +20102,7 @@ setup_warp_ipv6_chain() {
     
     local nodes=$(db_get_chain_nodes)
     local node_count=$(echo "$nodes" | jq 'length' 2>/dev/null || echo 0)
-    local selected_node_name=""
+    local selected_node_name="" routes_applied=false
     
     if [[ "$node_count" -gt 0 ]]; then
         echo -e "  ${C}已有节点:${NC}"
@@ -20169,7 +20141,7 @@ setup_warp_ipv6_chain() {
                 .chain_proxy.nodes = [.chain_proxy.nodes[]? | 
                     if .name == $name then .via_warp = true else . end
                 ]
-            '
+            ' || { _err "保存节点失败"; return 1; }
             
             _ok "已选择节点: $selected_node_name (通过 WARP)"
         elif [[ "$node_choice" == "$i" ]]; then
@@ -20275,12 +20247,11 @@ setup_warp_ipv6_chain() {
 
             case "$split_choice" in
                 1)
-                    db_clear_routing_rules
-                    db_add_routing_rule "all" "chain:$selected_node_name" "" "as_is"
+                    _apply_routing_change _replace_default_routes "chain:$selected_node_name" || return 1
+                    routes_applied=true
                     _ok "已配置: 全部流量 → WARP → 落地"
                     ;;
                 2)
-                    db_clear_routing_rules
                     echo ""
                     _info "将分别为 IPv4 / IPv6 添加 all 规则"
                     echo -e "  ${Y}选择 IPv4 出口:${NC}"
@@ -20292,8 +20263,8 @@ setup_warp_ipv6_chain() {
                     local outbound_v6=$(_select_outbound "选择 IPv6 出口" "no_check")
                     [[ -z "$outbound_v6" ]] && return 1
 
-                    db_add_routing_rule "all" "$outbound_v4" "" "ipv4_only"
-                    db_add_routing_rule "all" "$outbound_v6" "" "ipv6_only"
+                    _apply_routing_change _replace_default_routes "$outbound_v4" "$outbound_v6" || return 1
+                    routes_applied=true
 
                     local outbound_v4_name=$(_get_outbound_display_name "$outbound_v4")
                     local outbound_v6_name=$(_get_outbound_display_name "$outbound_v6")
@@ -20319,20 +20290,13 @@ setup_warp_ipv6_chain() {
     
     # 5. 重新生成配置
     echo ""
-    _info "正在生成双层链式代理配置..."
-    
-    # 重新生成 Xray 配置
-    local xray_protocols=$(get_xray_protocols)
-    if [[ -n "$xray_protocols" ]]; then
-        _rebuild_core_config xray || return 1
-        _ok "Xray 配置已更新"
-    fi
-    
-    # 重新生成 Sing-box 配置
-    local singbox_protocols=$(get_singbox_protocols)
-    if [[ -n "$singbox_protocols" ]]; then
-        _rebuild_core_config singbox || return 1
-        _ok "Sing-box 配置已更新"
+    if [[ "$routes_applied" == false ]]; then
+        _info "正在生成双层链式代理配置..."
+        local core
+        for core in xray singbox; do
+            [[ -n "$("get_${core}_protocols")" ]] || continue
+            _rebuild_core_config "$core" || return 1
+        done
     fi
     
     _ok "配置完成!"
@@ -20709,11 +20673,11 @@ _measure_probe_latency() {
     local attempts=0
     while [[ "${#samples[@]}" -lt "$probe_count" && "$attempts" -lt "$max_attempts" ]]; do
         ((attempts++))
-        if probe_total=$(curl -s -o /dev/null -w "%{time_total}" \
+        if probe_total=$(curl -qfsS --noproxy '' -o /dev/null -w "%{time_total}" \
             --connect-timeout "$CURL_TIMEOUT_FAST" \
             --max-time "$CURL_TIMEOUT_NORMAL" \
             --socks5-hostname "127.0.0.1:${proxy_port}" \
-            "$LATENCY_TEST_URL"); then
+            "$LATENCY_TEST_URL" 2>/dev/null); then
             local ms=$(awk -v t="$probe_total" 'BEGIN {if (t ~ /^[0-9.]+$/) printf "%.0f", t*1000}')
             [[ -n "$ms" ]] && samples+=("$ms")
         fi
@@ -33323,18 +33287,33 @@ perform_script_update() {
     fi
     
     _line
-    read -rp "  发现新版本，是否更新? [Y/n]: " confirm
-    if [[ "$confirm" =~ ^[nN]$ ]]; then
+    local confirm
+    if ! read -rp "  发现新版本，是否更新? [Y/n]: " confirm || [[ ! "$confirm" =~ ^([yY]|[yY][eE][sS])?$ ]]; then
         rm -f "$tmp_file"
         return 0
     fi
     
     _info "更新中..."
+    _with_named_lock script_install _install_script_candidate "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+    _ok "更新成功! v${VERSION} -> v${remote_ver}"
+    echo -e "  ${C}请重新运行脚本以使用新版本${NC}"
+    _line
+    exit 0
+}
+
+# 更新与回退都从已校验的文件安装，并在锁内一起切换两个目标和备份指针。
+_install_script_candidate() {
+    local tmp_file="$1"
     
     # 获取当前脚本路径
     local script_path
     script_path=$(readlink -f "$0") || { rm -f "$tmp_file"; return 1; }
     [[ -f "$script_path" ]] || { rm -f "$tmp_file"; _err "当前脚本路径无效"; return 1; }
+    if [[ "$(_extract_script_version "$script_path")" != "$VERSION" ]]; then
+        rm -f "$tmp_file"
+        _err "当前脚本已被替换，请重新运行 vless"
+        return 1
+    fi
     
     # 系统目录的脚本路径
     local system_script="/usr/local/bin/vless-server.sh"
@@ -33395,12 +33374,7 @@ perform_script_update() {
     fi
     rm -f "$tmp_file" "${stages[@]}" "${originals[@]}"
     (( ${#targets[@]} < 2 )) || _info "已同步更新系统目录脚本"
-    _ok "更新成功! v${VERSION} -> v${remote_ver}"
-    echo ""
-    echo -e "  ${C}请重新运行脚本以使用新版本${NC}"
     echo -e "  ${D}上一版本备份: ${backup_file}${NC}"
-    _line
-    exit 0
 }
 
 rollback_script_version() {
@@ -33408,7 +33382,6 @@ rollback_script_version() {
         _err "Snell 多用户服务依赖本版启动接口，请先迁移或卸载这些实例后再回退旧脚本"
         return 1
     fi
-    local backup_dir="$CFG/script-backups"
     local release_info previous_ver previous_tag rollback_file
     _info "正在从 GitHub 查找上一个正式版本标签..."
     release_info=$(_get_previous_stable_script_release "$VERSION") || {
@@ -33430,47 +33403,19 @@ rollback_script_version() {
         return 1
     fi
 
-    local current_path system_script
-    current_path=$(readlink -f "$0" 2>/dev/null || echo "$0")
-    system_script="/usr/local/bin/vless-server.sh"
-    [[ -f "$current_path" ]] || { rm -f "$rollback_file"; _err "无法确定当前脚本路径"; return 1; }
-
     echo -e "  当前版本: ${Y}v${VERSION}${NC}"
     echo -e "  GitHub 上一正式版: ${G}v${previous_ver}${NC}"
-    read -rp "  确认从 GitHub 退回到 v${previous_ver}? [y/N]: " confirm
-    if [[ ! "$confirm" =~ ^[yY]$ ]]; then
+    local confirm
+    if ! read -rp "  确认从 GitHub 退回到 v${previous_ver}? [y/N]: " confirm || [[ ! "$confirm" =~ ^[yY]$ ]]; then
         rm -f "$rollback_file"
         return 0
     fi
 
-    local swap_file
-    mkdir -p "$backup_dir" || { rm -f "$rollback_file"; return 1; }
-    swap_file=$(mktemp "$backup_dir/current.XXXXXX") || { rm -f "$rollback_file"; return 1; }
-    cp "$current_path" "$swap_file" && chmod 700 "$swap_file" || { rm -f "$swap_file" "$rollback_file"; return 1; }
-
-    if install -m 755 "$rollback_file" "$current_path"; then
-        # 从非系统路径运行时同步快捷命令实际使用的脚本。
-        if [[ "$current_path" != "$system_script" && -f "$system_script" ]]; then
-            install -m 755 "$rollback_file" "$system_script" || {
-                install -m 755 "$swap_file" "$current_path"
-                rm -f "$swap_file" "$rollback_file"
-                _err "系统脚本同步失败，已恢复当前版本"
-                return 1
-            }
-        fi
-        local saved_current="$backup_dir/vless-server-${VERSION}-$(date '+%Y%m%d_%H%M%S').sh"
-        mv "$swap_file" "$saved_current"
-        echo "$saved_current" > "$backup_dir/previous"
-        rm -f "$rollback_file"
-        _ok "脚本已回退: v${VERSION} → v${previous_ver}"
-        echo -e "  ${D}来源: GitHub 版本标签 ${previous_tag}${NC}"
-        echo -e "  ${C}请重新运行 vless 使用回退版本${NC}"
-        exit 0
-    fi
-
-    rm -f "$swap_file" "$rollback_file"
-    _err "脚本回退失败，当前版本未改变"
-    return 1
+    _with_named_lock script_install _install_script_candidate "$rollback_file" || { rm -f "$rollback_file"; return 1; }
+    _ok "脚本已回退: v${VERSION} → v${previous_ver}"
+    echo -e "  ${D}来源: GitHub 版本标签 ${previous_tag}${NC}"
+    echo -e "  ${C}请重新运行 vless 使用回退版本${NC}"
+    exit 0
 }
 
 do_update() {
@@ -33484,7 +33429,7 @@ do_update() {
         _item "0" "返回"
         _line
         local choice
-        read -rp "  请选择 [0-2]: " choice
+        read -rp "  请选择 [0-2]: " choice || return 0
         case "$choice" in
             1) perform_script_update; _pause ;;
             2) rollback_script_version; _pause ;;

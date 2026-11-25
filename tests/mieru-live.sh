@@ -10,6 +10,18 @@ fi
 if [[ $EUID -ne 0 ]]; then
     exec sudo -n -E bash "$0" "$@"
 fi
+# 此用例使用生成的真实 unit 和 mita 的固定路径，仅可在空白测试主机上运行。
+for path in /usr/local/bin/mita /etc/mita /var/lib/mita /var/run/mita /etc/systemd/system/vless-mieru.service; do
+    if [[ -e "$path" || -L "$path" ]]; then
+        echo "FAIL: 已存在 $path，请在空白测试主机上运行" >&2
+        exit 1
+    fi
+done
+unit_state=$(systemctl show -p LoadState --value vless-mieru.service) || true
+if [[ "$unit_state" != not-found ]]; then
+    echo "FAIL: vless-mieru.service 已存在或无法确定状态" >&2
+    exit 1
+fi
 repo=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d)
 chmod 755 "$fixture"
@@ -20,6 +32,7 @@ cleanup() {
     HOME="$fixture/home" "$MIERU_TEST_BIN" stop >/dev/null 2>&1 || true
     systemctl stop vless-mieru >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/vless-mieru.service; systemctl daemon-reload || true
+    if cmp -s "$MITA_TEST_BIN" /usr/local/bin/mita; then rm -f /usr/local/bin/mita; fi
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
     rm -rf "$fixture" /etc/mita /var/lib/mita /var/run/mita
 }
@@ -79,7 +92,7 @@ HOME="$fixture/home" "$MIERU_TEST_BIN" apply config "$fixture/client.json" || fa
 HOME="$fixture/home" "$MIERU_TEST_BIN" start || fail "客户端启动失败"
 body=""
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    body=$(curl -fsS --max-time 5 --socks5-hostname 127.0.0.1:38464 http://127.0.0.1:38462/ok.txt 2>/dev/null) && break
+    body=$(curl -qfsS --noproxy '' --max-time 5 --socks5-hostname 127.0.0.1:38464 http://127.0.0.1:38462/ok.txt 2>/dev/null) && break
     sleep 1
 done
 [[ "$body" == mieru-ok ]] || fail "经 Mieru 代理访问失败"
@@ -89,7 +102,7 @@ jq --arg p wrong-password '.profiles[0].user.password = $p' "$fixture/client.jso
 HOME="$fixture/home" "$MIERU_TEST_BIN" stop >/dev/null 2>&1 || true
 HOME="$fixture/home" "$MIERU_TEST_BIN" apply config "$fixture/bad.json" || fail "客户端配置无效"
 HOME="$fixture/home" "$MIERU_TEST_BIN" start || fail "客户端启动失败"
-if curl -fsS --max-time 5 --socks5-hostname 127.0.0.1:38464 http://127.0.0.1:38462/ok.txt >/dev/null 2>&1; then
+if curl -qfsS --noproxy '' --max-time 5 --socks5-hostname 127.0.0.1:38464 http://127.0.0.1:38462/ok.txt >/dev/null 2>&1; then
     fail "错误密码仍能连通"
 fi
 echo 'PASS real mita runs as the mita user from the generated unit and serves a mieru client'

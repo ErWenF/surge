@@ -2,11 +2,11 @@
   
 [![Telegram](https://img.shields.io/badge/Telegram-@vless__vaio-26A5E4?logo=telegram&logoColor=white)](https://t.me/vless_vaio)  
 
-**已有安装升级到 v3.7.22**。运行 `VLESS_SCRIPT_SOURCE_REF=main vless`，选择「检查脚本更新」→「1 检查并更新脚本」。看到目标版本 `v3.7.22` 后确认，更新器会备份旧脚本。重新运行 `vless`，进入「分流管理」查看各条规则的出口公网 IP，按 `10` 比较出口 IP 质量。
+**已有安装升级到 v3.7.23**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到目标版本 `v3.7.23` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.23 vless`，通过同一菜单更新。更新器会备份旧脚本，完成后重新运行 `vless`。
 
 v3.7.21 新增链式代理主备故障转移、Mieru、HY2 Salamander 和公网 IP 变化检测。sing-box 全局分流规则引用空负载均衡组时，仅拒绝命中该规则的流量。详见[主备故障转移](docs/chain-failover.md)和[负载均衡组行为](docs/singbox-balancer-strategies.md)。
 
-### 重建后更换落地节点（开发版）
+### 重建后更换落地节点
 
 保留列表里的旧节点，打开「分流管理 → 2 链式代理 → 13 更换落地节点（保留规则）」，选择旧节点，再粘贴重建后的分享链接。新链接可以有不同的名称、协议、地址、端口和凭据。核对原连接、新连接、受影响的绑定和新节点实测出口 IP，输入 `y` 应用。探测未取得 IP 时，直接回车可取消。
 

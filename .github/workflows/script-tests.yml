@@ -8,8 +8,17 @@ permissions:
   contents: read
 jobs:
   test:
+    name: Script regression (sing-box ${{ matrix.version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '1.14.0'
+            source: ErWenF/surge/494805b1427d9104906562af5288fad6e0408a70
+          - version: '1.14.4'
+            source: mozisen/surge/aa27a9aa59e722113e8362cc7055b775e33dfb0a
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,17 +29,18 @@ jobs:
           cache: false
       - name: Fetch verified statistics core and grpcurl
         env:
-          # 本 Fork 的 singbox-stats-binaries 分支目前只发布了 v1.14.0 预编译统计核心
-          CORE_VERSION: '1.14.0'
+          CORE_VERSION: ${{ matrix.version }}
+          CORE_SOURCE: ${{ matrix.source }}
         run: |
           set -euo pipefail
-          base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/singbox-stats-binaries/v$CORE_VERSION/linux-amd64-glibc"
+          base="https://raw.githubusercontent.com/$CORE_SOURCE/v$CORE_VERSION/linux-amd64-glibc"
           mkdir -p "$RUNNER_TEMP/core"
           curl -fsSL "$base/manifest.json" -o "$RUNNER_TEMP/core/manifest.json"
           curl -fsSL "$base/sing-box.tar.gz" -o "$RUNNER_TEMP/core/pkg.tar.gz"
           echo "$(jq -r .archive_sha256 "$RUNNER_TEMP/core/manifest.json")  $RUNNER_TEMP/core/pkg.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/core/pkg.tar.gz" -C "$RUNNER_TEMP/core"
           echo "$(jq -r .binary_sha256 "$RUNNER_TEMP/core/manifest.json")  $RUNNER_TEMP/core/sing-box" | sha256sum -c -
+          "$RUNNER_TEMP/core/sing-box" version | grep -Fx "sing-box version $CORE_VERSION"
           GOBIN="$RUNNER_TEMP/core" go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.4
       - name: Fetch verified mieru server and client
         env:

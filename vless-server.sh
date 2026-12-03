@@ -5605,7 +5605,8 @@ _render_xray_config() {
         if [[ -n "$user_routing_rules" && "$user_routing_rules" != "[]" ]]; then
             # 确保用户路由需要的outbounds存在
             local user_routing_needs=$(gen_xray_user_routing_outbounds)
-            for need in $user_routing_needs; do
+            local need
+            while IFS= read -r need; do
                 case "$need" in
                     warp)
                         if ! echo "$outbounds" | jq -e '.[] | select(.tag == "warp-prefer-ipv4")' >/dev/null 2>&1; then
@@ -5625,8 +5626,8 @@ _render_xray_config() {
                         fi
                         ;;
                 esac
-            done
-            
+            done <<< "$user_routing_needs"
+
             # 用户级规则放在最前面，优先匹配
             if [[ -n "$routing_rules" && "$routing_rules" != "[]" ]]; then
                 routing_rules=$(echo "$user_routing_rules" | jq --argjson global_rules "$routing_rules" '. + $global_rules')
@@ -5759,7 +5760,8 @@ _render_xray_config() {
             
             # 确保用户路由需要的outbounds存在
             local user_routing_needs=$(gen_xray_user_routing_outbounds)
-            for need in $user_routing_needs; do
+            local need
+            while IFS= read -r need; do
                 case "$need" in
                     warp)
                         local warp_out=$(gen_xray_warp_outbound)
@@ -5802,8 +5804,8 @@ _render_xray_config() {
                         fi
                         ;;
                 esac
-            done
-            
+            done <<< "$user_routing_needs"
+
             # 添加 API 规则到用户路由规则前面
             local api_rule='{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}'
             local all_rules=$(echo "$user_routing_rules" | jq --argjson api "$api_rule" '[$api] + .')
@@ -5977,6 +5979,7 @@ _render_xray_config() {
     fi
 
     _apply_port_routing_config xray "$xray_output_file" || return 1
+    _ensure_chain_warp_outbound xray "$xray_output_file" || return 1
     
     if [[ -n "$failed_protocols" ]]; then
         _warn "以下协议配置失败: $failed_protocols"
@@ -14055,6 +14058,7 @@ _render_singbox_config() {
     rendered=$(mktemp "${singbox_output_file}.render.XXXXXX") || return 1
     if ! echo "$base_config" | jq --argjson ibs "$inbounds" '.inbounds = $ibs' > "$rendered" ||
        ! _apply_port_routing_config singbox "$rendered" ||
+       ! _ensure_chain_warp_outbound singbox "$rendered" ||
        ! jq empty "$rendered" 2>/dev/null ||
        ! chmod 600 "$rendered" || ! mv "$rendered" "$singbox_output_file"; then
         rm -f "$rendered"
@@ -19776,9 +19780,9 @@ _del_routing_rule() {
 # Save the database before mutation and validate both cores before restarting.
 _apply_routing_change() {
     if [[ "${DB_LOCK_OWNER:-}" != "$BASHPID" ]]; then _with_db_lock _apply_routing_change "$@"; return $?; fi
-    case "$1" in db_add_routing_rule|db_del_routing_rule|db_clear_routing_rules|_replace_default_routes) ;; *) return 1 ;; esac
+    case "$1" in db_add_routing_rule|db_del_routing_rule|db_clear_routing_rules|_replace_default_routes|db_replace_chain_node) ;; *) return 1 ;; esac
     local core backup core_backup config service staged failed='' rollback_failed=0
-    local -a cores=() backups=() touched=()
+    local -a cores=() backups=() changed=() touched=()
     [[ -z "$(get_xray_protocols)" ]] || cores+=(xray)
     [[ -z "$(get_singbox_protocols)" ]] || cores+=(singbox)
     for core in "${cores[@]}"; do _flush_core_traffic "$core" || return 1; done
@@ -19789,13 +19793,22 @@ _apply_routing_change() {
         core_backup=$(_user_change_begin "$core") || return 1
         backups+=("$core_backup")
     done
-    "$@" || failed='分流规则写入失败'
-    local i
+    if ! "$@"; then
+        [[ "$1" != db_replace_chain_node ]] || return 1
+        failed='分流配置写入失败'
+    fi
+    local i state
     for i in "${!cores[@]}"; do
         [[ -z "$failed" ]] || break
-        _user_change_apply "${cores[$i]}" "${backups[$i]}" validate || failed='核心配置校验失败'
+        _user_change_apply "${cores[$i]}" "${backups[$i]}" validate || { failed='核心配置校验失败'; break; }
+        if [[ "$1" == db_replace_chain_node ]]; then
+            state=$(_chain_replacement_config_state "$2" "${cores[$i]}" "${backups[$i]}") ||
+                { failed="${cores[$i]} 候选配置缺少落地节点所需的出站"; break; }
+            [[ "$state" != skip ]] || continue
+        fi
+        changed+=("$i")
     done
-    for i in "${!cores[@]}"; do
+    for i in "${changed[@]}"; do
         [[ -z "$failed" ]] || break
         config="$CFG/config.json"
         [[ "${cores[$i]}" != singbox ]] || config="$CFG/singbox.json"
@@ -19805,7 +19818,7 @@ _apply_routing_change() {
             failed='核心配置写入失败'
         fi
     done
-    for i in "${!cores[@]}"; do
+    for i in "${changed[@]}"; do
         [[ -z "$failed" ]] || break
         [[ -f "${backups[$i]}/running" ]] || continue
         service=vless-reality
@@ -20622,6 +20635,7 @@ _with_probe_proxy() (
         final=warp
     else
         via_warp=$(jq -r '.via_warp // false' <<< "$node") || return 1
+        if [[ "$via_warp" == true && "$(db_get_warp_mode)" == disabled ]]; then via_warp=false; fi
         outbound=$("gen_${core}_chain_outbound" "$node" proxy "$ip_mode") || return 1
         [[ -n "$outbound" ]] || return 1
     fi
@@ -20815,7 +20829,7 @@ check_node_latency() {
 
 # 数据库：链式代理节点操作
 db_get_chain_nodes() { jq -r '.chain_proxy.nodes // []' "$DB_FILE" 2>/dev/null; }
-db_get_chain_node() { jq -r --arg name "$1" '.chain_proxy.nodes[] | select(.name == $name)' "$DB_FILE" 2>/dev/null; }
+db_get_chain_node() { jq -r --arg name "$1" '.chain_proxy.nodes[]? | select(.name == $name)' "$DB_FILE" 2>/dev/null; }
 db_get_chain_active() { jq -r '.chain_proxy.active // empty' "$DB_FILE" 2>/dev/null; }
 db_set_chain_active() {
     _db_apply --arg name "$1" '.chain_proxy.active = $name'
@@ -20826,7 +20840,67 @@ db_add_chain_node() {
     if ! echo "$node_json" | jq empty 2>/dev/null; then
         return 1
     fi
-    _db_apply --argjson node "$node_json" '.chain_proxy.nodes = ((.chain_proxy.nodes // []) + [$node])'
+    _db_apply --argjson node "$node_json" '
+        select(all(.chain_proxy.nodes[]?; .name != $node.name))
+        | .chain_proxy.nodes = ((.chain_proxy.nodes // []) + [$node])'
+}
+
+# 本地名称是规则的引用键。只有选中的记录仍与预览一致时才写入。
+db_replace_chain_node() {
+    local name="$1" expected="$2" candidate="$3"
+    _db_apply --arg name "$name" --slurpfile old <(printf '%s' "$expected") \
+        --slurpfile new <(printf '%s' "$candidate") '
+        select([$new[].name] == [$name] and [.chain_proxy.nodes[] | select(.name == $name)] == $old and ($old|length)==1)
+        | (.chain_proxy.nodes[] | select(.name == $name)) = $new[0]' ||
+        { _err "节点记录已变更、存在重名或写入失败，请重新选择"; return 1; }
+}
+
+_chain_node_references() {
+    jq -c --arg name "$1" '
+        ("chain:" + $name) as $target |
+        {rules:[.routing_rules[]? | select(.outbound == $target)],
+         ports:[.port_routing[]? | select(.outbound == $target)],
+         users:[("xray","singbox") as $core | .[$core] // {} | to_entries[] | .key as $proto |
+             .value | (if type=="array" then .[] else . end) | objects | .port as $port |
+             .users[]? | select(.routing == $target) | {core:$core,protocol:$proto,port:$port,name,enabled}],
+         groups:[.balancer_groups[]? | (.nodes // [] | index($name)) as $pos | select($pos != null) |
+             {name,strategy,position:($pos+1)}], active:(.chain_proxy.active == $name)}' "$DB_FILE"
+}
+
+_show_chain_node_references() {
+    local refs
+    refs=$(_chain_node_references "$1") || return 1
+    jq -r '
+        "  全局规则 \(.rules|length) 条，端口绑定 \(.ports|length) 个，用户绑定 \(.users|length) 个",
+        (.rules[] | "    规则  \(.type) \(.domains // "")"),
+        (.ports[] | "    端口  \(.core)/\(.protocol)/\(.port)"),
+        (.users[] | "    用户  \(.core)/\(.protocol)/\(.port)  \(.name)"),
+        (.groups[] | if .strategy=="failover" then
+            "    主备组  \(.name)  优先级 \(.position)（\(if .position==1 then "主节点" else "备用节点" end)）"
+            else "    均衡组  \(.name)  第 \(.position) 位" end),
+        (if .active then "    当前活动节点" else empty end)' <<< "$refs"
+}
+
+# 一些生成器会跳过不兼容的出站，但核心仍可能接受剩余配置。
+_chain_replacement_config_state() {
+    local name="$1" core="$2" backup="$3" before="$3/active.json" refs
+    [[ -f "$before" ]] || before=/dev/null
+    refs=$(_chain_node_references "$name") || return 1
+    jq -er --arg name "$name" --arg core "$core" --argjson refs "$refs" --slurpfile old "$before" '
+        ("chain-" + $name) as $base |
+        [.outbounds[]?.tag] as $tags | [$old[].outbounds[]?.tag] as $prior |
+        [$base, ($base + ("-ipv4","-ipv6","-prefer-ipv4","-prefer-ipv6"))] as $variants |
+        [$refs.ports[] | select(.core==$core) | "port-route-\($core)-\(.protocol)-\(.port)"] as $ports |
+        [$refs.rules[] | $base + ({"ipv4_only":"-ipv4","ipv6_only":"-ipv6","prefer_ipv6":"-prefer-ipv6"}[.ip_version // ""] // "-prefer-ipv4")] as $global |
+        ($tags + $prior + [.routing.balancers[]?.tag, $old[].routing.balancers[]?.tag]) as $group_tags |
+        [$refs.groups[] | .name as $g | select(($group_tags | index("balancer-"+$g)) != null) |
+            $base+"-prefer-ipv4"] as $groups |
+        [$refs.users[] | select(.core==$core and .enabled!=false) |
+            if $core=="singbox" then $base else $base+"-prefer-ipv4" end] as $users |
+        [$prior[] | select(. as $t | $variants | index($t)!=null)] as $existing |
+        select((($ports+$global+$groups+$users+$existing) - $tags | length)==0) |
+        if . == $old[0] or all($tags[]; . as $t | $variants+$ports | index($t)==null)
+        then "skip" else "apply" end' "$backup/candidate.json"
 }
 db_del_chain_node() {
     local name="$1"
@@ -21257,6 +21331,20 @@ parse_subscription() {
     _ok "解析到 $count 个节点"
 }
 
+# 端口、用户或组也可单独引用双层链式节点，补齐这些出站依赖的默认 WARP。
+_ensure_chain_warp_outbound() {
+    local core="$1" file="$2" warp tmp
+    jq -e 'any(.outbounds[]?; (.detour // .streamSettings.sockopt.dialerProxy) == "warp")
+        and all((.outbounds[], .endpoints[]?); .tag != "warp")' "$file" >/dev/null || return 0
+    warp=$("gen_${core}_warp_outbound") && [[ -n "$warp" ]] || { _err "双层链式节点需要可用的 WARP 配置"; return 1; }
+    tmp=$(mktemp "${file}.warp.XXXXXX") || return 1
+    if jq --slurpfile warp <(printf '%s' "$warp") '
+        if $warp[0].endpoint then .endpoints += [$warp[0].endpoint]
+        else .outbounds += [$warp[0]] end' "$file" > "$tmp" && mv "$tmp" "$file"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
 # 生成 Xray 链式代理 outbound (支持指定节点名/节点JSON和自定义 tag)
 # 用法: gen_xray_chain_outbound [节点名|节点JSON] [tag] [ip_mode]
 # 第三个参数 ip_mode: ipv4_only, ipv6_only, prefer_ipv4 (默认), prefer_ipv6
@@ -21279,7 +21367,6 @@ gen_xray_chain_outbound() {
     # 自动检测 via_warp 标志 (用于双层链式代理: WARP → IPv6 落地)
     local node_via_warp=$(echo "$node" | jq -r '.via_warp // false')
     if [[ "$node_via_warp" == "true" && -z "$dialer_proxy" ]]; then
-        # 检查 WARP 是否已配置
         local warp_mode=$(db_get_warp_mode)
         if [[ -n "$warp_mode" && "$warp_mode" != "disabled" ]]; then
             dialer_proxy="warp"
@@ -21485,6 +21572,14 @@ gen_singbox_chain_outbound() {
         node=$(db_get_chain_node "$node_ref")
     fi
     [[ -z "$node" || "$node" == "null" ]] && return
+
+    if jq -e '.via_warp == true' <<< "$node" >/dev/null && [[ "$(db_get_warp_mode)" != disabled ]]; then
+        local inner
+        inner=$(gen_singbox_chain_outbound "$(jq -c 'del(.via_warp)' <<< "$node")" "$tag" "$ip_mode") || return 1
+        [[ -n "$inner" ]] || return 1
+        jq '.detour="warp" | del(.domain_strategy)' <<< "$inner"
+        return
+    fi
     
     local type=$(echo "$node" | jq -r '.type')
     local server=$(echo "$node" | jq -r '.server')
@@ -21610,22 +21705,28 @@ gen_singbox_chain_outbound() {
 
 # 添加节点交互 (带解析预览和自定义名称)
 _add_chain_node_interactive() {
+    local old="${1:-}" link node custom_name='' final_name use_now
     _header
-    echo -e "  ${W}添加代理节点${NC}"
+    if [[ -n "$old" ]]; then
+        printf '  更换落地节点（保留规则）  %s\n' "$(jq -r '.name' <<< "$old")"
+    else
+        echo -e "  ${W}添加代理节点${NC}"
+    fi
     _line
     echo -e "  ${D}支持: ss/vmess/vless/trojan/hysteria2/socks5/naive${NC}"
     echo ""
     
     echo -e "  ${Y}粘贴代理链接:${NC}"
-    read -rp "  链接: " link
-    [[ -z "$link" ]] && return
+    read -rsp "  链接（隐藏输入）: " link || return 0
+    printf '\n'
+    [[ -n "$link" ]] || return 0
     
     # 解析链接
     echo ""
     echo -e "  ${C}▸${NC} 解析链接中..."
-    local node=$(parse_proxy_link "$link")
-    
-    if [[ -z "$node" ]]; then
+    if ! node=$(parse_proxy_link "$link") || ! jq -e '
+        (.server|type=="string" and length>0 and .!="null") and
+        (.port|type=="number" and floor==. and .>=1 and .<=65535)' <<< "$node" >/dev/null || [[ -z "$node" ]]; then
         _err "链接解析失败，请检查格式"
         _pause
         return
@@ -21650,28 +21751,43 @@ _add_chain_node_interactive() {
     
     # 询问是否自定义名称
     echo ""
-    echo -e "  ${D}直接回车使用原名称，或输入新名称${NC}"
-    read -rp "  自定义名称 [$orig_name]: " custom_name
-    
-    local final_name="${custom_name:-$orig_name}"
-    
-    # 检查是否已存在同名节点
-    if db_chain_node_exists "$final_name"; then
-        echo ""
-        _warn "节点 '$final_name' 已存在"
-        read -rp "  是否覆盖? [y/N]: " overwrite
-        if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
-            _info "已取消"
-            _pause
-            return
+    if [[ -n "$old" ]]; then
+        final_name=$(jq -er '.name' <<< "$old") || return 1
+    else
+        echo -e "  ${D}直接回车使用原名称，或输入新名称${NC}"
+        read -rp "  自定义名称 [$orig_name]: " custom_name || return 0
+        final_name="${custom_name:-$orig_name}"
+        old=$(db_get_chain_node "$final_name")
+    fi
+
+    if [[ -n "$old" ]]; then
+        local confirm ips
+        local -A routing_samples=()
+        node=$(jq -ces --arg name "$final_name" 'select(length==2) | .[0] as $old | .[1] + {name:$name}
+            | if ($old|has("via_warp")) then .via_warp=$old.via_warp else . end' <<< "$old
+$node") || { _err "旧节点名称不唯一，请检查节点列表"; _pause; return 1; }
+        printf '  保留本地名称  %s\n' "$final_name"
+        jq -r '"  原连接  \(.type)  \(.server)  端口 \(.port)"' <<< "$old"
+        if jq -e '.via_warp == true' <<< "$node" >/dev/null; then
+            printf '  保留 WARP 双层链式设置（当前模式 %s）\n' "$(db_get_warp_mode)"
         fi
-        db_del_chain_node "$final_name"
+        _show_chain_node_references "$final_name" || return 1
+        printf '  正在通过新节点探测出口 IP…\n'
+        _sample_routing_exit "chain:$final_name" "$node"
+        ips=$(jq -rs 'map(.ip // empty) | unique | join(" / ")' <<< "${routing_samples[chain:$final_name]}")
+        if [[ -n "$ips" ]]; then printf '  新节点实测出口 IP  %s\n' "$ips"
+        else _warn "未取得新节点的出口 IP，线路可用性尚未确认"; fi
+        read -rp "  确认更换并应用到现有规则？[y/N]: " confirm || return 0
+        if [[ "$confirm" =~ ^[Yy]$ ]]; then
+            _apply_routing_change db_replace_chain_node "$final_name" "$old" "$node" || { _pause; return 1; }
+            _ok "已更换落地节点：$final_name，现有规则继续使用此名称"
+        else
+            _info "已取消更换"
+        fi
+        _pause
+        return 0
     fi
-    
-    # 更新节点名称
-    if [[ "$final_name" != "$orig_name" ]]; then
-        node=$(echo "$node" | jq --arg name "$final_name" '.name = $name')
-    fi
+    node=$(jq --arg name "$final_name" '.name = $name' <<< "$node") || return 1
     
     # 保存节点
     if db_add_chain_node "$node"; then
@@ -22462,10 +22578,11 @@ manage_chain_proxy() {
         _item "10" "删除节点"
         _item "11" "删除负载均衡组"
         _item "12" "故障转移检测网址"
+        _item "13" "更换落地节点（保留规则）"
         _item "0" "返回"
         _line
 
-        read -rp "  请选择: " choice
+        read -rp "  请选择: " choice || return 0
 
         case "$choice" in
             1)
@@ -22594,9 +22711,9 @@ manage_chain_proxy() {
                 _line
                 _pause
                 ;;
-            10)
+            10|13)
                 _header
-                echo -e "  ${W}删除节点${NC}"
+                if [[ "$choice" == 13 ]]; then printf '  选择要更换的旧节点\n'; else printf '  删除节点\n'; fi
                 _line
                 
                 local nodes=$(db_get_chain_nodes)
@@ -22615,12 +22732,15 @@ manage_chain_proxy() {
                 done
                 
                 _line
-                echo -e "  ${D}输入 all 删除全部, 0 返回${NC}"
-                read -rp "  选择编号: " idx
+                [[ "$choice" != 10 ]] || echo -e "  ${D}输入 all 删除全部${NC}"
+                read -rp "  选择编号（0 返回）: " idx || return 0
                 
                 if [[ "$idx" == "0" ]]; then
                     continue
-                elif [[ "$idx" == "all" ]]; then
+                elif [[ "$choice" == 10 && "$idx" == "all" ]]; then
+                    local confirm
+                    read -rp "  将删除全部节点及其直接分流和端口规则。确认？[y/N]: " confirm || return 0
+                    [[ "$confirm" =~ ^[Yy]$ ]] || continue
                     _db_apply '
                         del(.chain_proxy)
                         | .routing_rules = [.routing_rules[]? | select(.outbound | startswith("chain:") | not)]
@@ -22629,15 +22749,29 @@ manage_chain_proxy() {
                     _ok "已删除所有节点"
                     _ok "已清理相关分流规则"
                     _regenerate_proxy_configs
-                elif [[ -n "$idx" && "$idx" =~ ^[0-9]+$ ]]; then
-                    local name=$(echo "$nodes" | jq -r ".[$((idx-1))].name // empty")
-                    if [[ -n "$name" ]]; then
+                elif [[ "$idx" =~ ^[0-9]{1,9}$ ]] && (( 10#$idx >= 1 && 10#$idx <= count )); then
+                    local old_node name confirm
+                    old_node=$(jq -c --argjson i "$((10#$idx-1))" '.[$i]' <<< "$nodes")
+                    name=$(jq -r '.name' <<< "$old_node")
+                    if [[ "$choice" == 13 ]]; then
+                        _add_chain_node_interactive "$old_node"
+                        continue
+                    fi
+                    _show_chain_node_references "$name" || continue
+                    _warn "删除会清理该节点的直接分流和端口规则；重建服务器可选择更换"
+                    read -rp "  r 更换并保留规则，y 删除，回车返回: " confirm || return 0
+                    if [[ "$confirm" =~ ^[Rr]$ ]]; then
+                        _add_chain_node_interactive "$old_node"
+                        continue
+                    elif [[ "$confirm" =~ ^[Yy]$ ]]; then
                         db_del_chain_node "$name"
                         # 清理引用该节点的分流规则
                         _db_apply --arg out "chain:$name" '.routing_rules = [.routing_rules[]? | select(.outbound != $out)]'
                         _ok "已删除: $name"
                         _regenerate_proxy_configs
                     fi
+                else
+                    _err "无效的编号"
                 fi
                 _pause
                 ;;

@@ -1541,37 +1541,8 @@ db_list_users() {
 #   2. 单端口旧格式 (无 users 但有 uuid/password): 返回 1
 #   3. 多端口数组 (无 users 但每个端口有 uuid/password): 返回端口实例数量
 db_count_users() {
-    local core="$1" proto="$2"
     [[ ! -f "$DB_FILE" ]] && return 1
-    
-    # 使用 jq 一次性计算，处理所有情况
-    local count=$(jq -r --arg c "$core" --arg p "$proto" '
-        .[$c][$p] as $cfg |
-        if $cfg == null then
-            0
-        elif ($cfg | type) == "array" then
-            # 多端口数组: 统计所有端口的 users，或统计有 uuid/password 的端口数
-            ($cfg | map(.users // [] | length) | add) as $users_total |
-            if $users_total > 0 then
-                $users_total
-            else
-                # 没有 users 数组，统计有默认凭证的端口数
-                [$cfg[] | select(.uuid != null or .password != null)] | length
-            end
-        else
-            # 单端口对象
-            ($cfg.users // [] | length) as $users_len |
-            if $users_len > 0 then
-                $users_len
-            elif ($cfg.uuid != null or $cfg.password != null) then
-                1
-            else
-                0
-            end
-        end
-    ' "$DB_FILE" 2>/dev/null)
-    
-    echo "${count:-0}"
+    db_list_users "$1" "$2" | awk 'NF {n++} END {print n+0}'
 }
 
 # 更新用户流量 (支持多端口数组格式)
@@ -1786,16 +1757,33 @@ db_set_user_routing() {
     if [[ "${DB_LOCK_OWNER:-}" != "$BASHPID" ]]; then _with_db_lock db_set_user_routing "$@"; return $?; fi
     local core="$1" proto="$2" name="$3" routing="$4" backup
     [[ ! -f "$DB_FILE" ]] && return 1
+    if ! _user_management_supported "$core" "$proto" && [[ "$core:$proto" != xray:ss-legacy ]]; then
+        _err "$core/$proto 不支持按用户匹配路由，请使用端口出口设置"
+        return 1
+    fi
     _flush_core_traffic "$core" || return 1
     backup=$(_user_change_begin "$core") || return 1
-    _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg r "$routing" '
-        .[$c][$p] as $cfg |
-        if ($cfg | type) == "array" then
-            .[$c][$p] = [$cfg[] | .users = ([.users // [] | .[] | if .name == $n then .routing = $r else . end])]
-        else
-            .[$c][$p].users = [.[$c][$p].users // [] | .[] | if .name == $n then .routing = $r else . end]
-        end
-    ' || return 1
+    _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg r "$routing" --arg today "$(date +%F)" '
+        .[$c][$p] |= (
+            (type == "array") as $multi |
+            # 旧端口只有顶层凭证；按菜单使用的名称补全所选用户，保留原有密钥。
+            def materialize_default:
+                (if $multi then "default-\(.port)" else "default" end) as $default |
+                (.uuid // .password // "") as $credential |
+                if (.users | length) == 0 and $n == $default and $credential != "" and .multi_user != true then
+                    .users = [{name:$n, uuid:$credential, used:0, quota:0, enabled:true, created:$today, expire_date:""}]
+                else . end;
+            (if $multi then map(materialize_default) else materialize_default end) |
+            [path((if $multi then .[] else . end) | .users[]? | select(.name == $n))] as $matches |
+            if ($matches | length) != 1 then error("missing or ambiguous user") else
+                $matches[0] as $user | getpath($user[:-2]) as $row |
+                if ($p == "ss2022" or $p == "ss-legacy") and $row.multi_user != true and
+                    (($row.users | length) != 1 or ($n != "default" and $n != "default-\($row.port)") or
+                     getpath($user).uuid != $row.password) then error("invalid single-key user")
+                else setpath($user + ["routing"]; $r) end
+            end
+        )
+    ' || { _err "无法保存 $name 的路由，请检查用户是否存在、重名或与端口凭证不符"; return 1; }
     
     _user_change_apply "$core" "$backup"
 }
@@ -6558,7 +6546,7 @@ add_xray_inbound_v2() {
             fi
             ;;
         ss2022|ss-legacy)
-            local ss_clients='[]' ss_multi=false
+            local ss_clients='[]' ss_multi=false ss_email=''
             if [[ "$base_protocol" == ss2022 ]]; then
                 ss_multi=$(echo "$cfg" | jq -r '.multi_user // false')
                 if [[ "$ss_multi" == true ]]; then
@@ -6568,12 +6556,21 @@ add_xray_inbound_v2() {
                     [[ "$(echo "$ss_clients" | jq 'length')" -gt 0 ]] || { rm -f "$tmp_inbound"; return 2; }
                 fi
             fi
+            if [[ "$ss_multi" != true ]]; then
+                # 单密钥模式使用入站 email 匹配用户路由，添加 clients 会改变客户端认证方式。
+                ss_email=$(jq -r --arg proto "$base_protocol" '
+                    . as $row | .users | select(length == 1) | .[0] |
+                    select(.enabled != false and (.routing // "") != "") |
+                    select(.uuid == $row.password and (.name == "default" or .name == "default-\($row.port)")) |
+                    .name + "@" + $proto' <<< "$cfg") || { rm -f "$tmp_inbound"; return 1; }
+            fi
             jq -n \
                 --argjson port "$port" \
                 --arg method "$method" \
                 --arg password "$password" \
                 --argjson clients "$ss_clients" \
                 --argjson multi "$ss_multi" \
+                --arg email "$ss_email" \
                 --arg tag "$inbound_tag" \
                 --arg listen_addr "$listen_addr" \
             '{
@@ -6584,7 +6581,7 @@ add_xray_inbound_v2() {
                     method: $method,
                     password: $password,
                     network: "tcp,udp"
-                } + (if $multi then {clients: $clients} else {} end)),
+                } + (if $multi then {clients: $clients} elif $email != "" then {email: $email} else {} end)),
                 tag: $tag
             }' > "$tmp_inbound"
             ;;
@@ -31248,6 +31245,7 @@ _set_user_routing() {
                     _ok "用户 $name 路由已设置为: $new_fmt"
                 else
                     _err "设置失败"
+                    return 1
                 fi
             fi
             return

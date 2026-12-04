@@ -43,6 +43,7 @@ def main(binary, singbox):
         cfg = root / "cfg"
         cfg.mkdir()
         a, b, api, relay_port, relay_api, singbox_api = [port() for _ in range(6)]
+        single_port, single_key = port(), ss.key(16)
         master, user_a, user_b, relay_key = [ss.key(16) for _ in range(4)]
         env = dict(os.environ, fixture=tmp, XRAY_BIN=binary, SINGBOX_BIN=singbox,
                    TEST_XRAY_API_PORT=str(api), TEST_SINGBOX_API_PORT=str(singbox_api))
@@ -78,7 +79,10 @@ def main(binary, singbox):
             {"port": a, "password": master, "method": "2022-blake3-aes-128-gcm", "multi_user": True,
              "users": [{"name": "default-a", "uuid": user_a, "enabled": True, "used": 0, "quota": 0}]},
             {"port": b, "password": master, "method": "2022-blake3-aes-128-gcm", "multi_user": True,
-             "users": [{"name": "default-b", "uuid": user_b, "enabled": True, "used": 0, "quota": 0}]}]},
+             "users": [{"name": "default-b", "uuid": user_b, "enabled": True, "used": 0, "quota": 0}]},
+            {"port": single_port, "password": single_key, "method": "2022-blake3-aes-128-gcm"}]},
+            "balancer_groups": [{"name": "FO", "strategy": "failover", "nodes": ["test-relay"]}],
+            "failover_test_urls": [f"http://127.0.0.1:{web.server_port}/"],
             "singbox": {}, "chain_proxy": {"nodes": [{"name": "test-relay", "type": "shadowsocks",
                 "server": "127.0.0.1", "port": relay_port, "method": "2022-blake3-aes-128-gcm",
                 "password": relay_key}]}, "meta": {}}
@@ -105,7 +109,7 @@ def main(binary, singbox):
                 if protocol == "shadowsocks":
                     outbound = {"protocol": protocol, "settings": {"servers": [{
                         "address": "127.0.0.1", "port": target, "method": "2022-blake3-aes-128-gcm",
-                        "password": master + ":" + credential}]}}
+                        "password": credential if target == single_port else master + ":" + credential}]}}
                 else:
                     outbound = {"protocol": "trojan", "settings": {"servers": [{
                         "address": "127.0.0.1", "port": target, "password": credential}]},
@@ -154,10 +158,18 @@ def main(binary, singbox):
             assert routed > 0
             traffic(b, user_b)
             assert sum(stats(binary, relay_api, "inbound>>>relay").values()) == routed
+            operation("user-route", f"default-{single_port}", "balancer:FO")
+            subprocess.run([binary, "api", "bo", f"--server=127.0.0.1:{api}", "-b", "balancer-FO",
+                            "chain-test-relay-prefer-ipv4"], check=True, capture_output=True, timeout=5)
+            traffic(single_port, single_key)
             relay.terminate()
             relay.wait(timeout=5)
             traffic(a, user_a, False)
+            traffic(single_port, single_key, False)
             traffic(b, user_b)
+            operation("user-route", f"default-{single_port}", "")
+            traffic(single_port, single_key)
+            print("PASS original single key uses the selected failover relay for TCP/UDP, sibling stays direct, clear restores access")
             operation("route", a, "default")
             traffic(a, user_a)
             print("PASS TCP/UDP use assigned relay; sibling bypasses relay; unavailable UDP never falls back; clear restores direct")

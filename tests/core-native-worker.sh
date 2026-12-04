@@ -63,6 +63,7 @@ case "${1:-}" in
     cycle-disable) db_set_user_enabled "$2" "$3" "$4" false quota ;;
     flush) _with_db_lock _flush_core_traffic xray ;;
     route) apply_port_routing_change xray ss2022 "$2" "$3" ;;
+    user-route) db_set_user_routing xray ss2022 "$2" "$3" ;;
     singbox-check) generate_singbox_config ;;
     singbox-start) _start_core_service vless-singbox sing-box "$(get_singbox_protocols)" generate_singbox_config ;;
     singbox-disable) db_set_user_enabled singbox trojan "$2" false ;;

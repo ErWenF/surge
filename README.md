@@ -2,7 +2,9 @@
   
 [![Telegram](https://img.shields.io/badge/Telegram-@vless__vaio-26A5E4?logo=telegram&logoColor=white)](https://t.me/vless_vaio)  
 
-**已有安装升级到 v3.7.23**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到目标版本 `v3.7.23` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.23 vless`，通过同一菜单更新。更新器会备份旧脚本，完成后重新运行 `vless`。
+**已有安装升级到 v3.7.24**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到目标版本 `v3.7.24` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.24 vless`，通过同一菜单更新。更新器会备份旧脚本，完成后重新运行 `vless`。
+
+v3.7.24 修复 Xray SS2022 默认用户修改路由后提示成功、重新进入却仍显示「全局规则」的问题。遇到过这个问题的用户，更新后请在「用户管理 → 修改用户路由」中重新选择一次出口或主备组。原有单密钥客户端可继续使用。
 
 v3.7.21 新增链式代理主备故障转移、Mieru、HY2 Salamander 和公网 IP 变化检测。sing-box 全局分流规则引用空负载均衡组时，仅拒绝命中该规则的流量。详见[主备故障转移](docs/chain-failover.md)和[负载均衡组行为](docs/singbox-balancer-strategies.md)。
 

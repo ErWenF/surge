@@ -54,7 +54,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.7.24"
+readonly VERSION="3.7.25"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/ErWenF/surge"
 readonly SCRIPT_REPO="ErWenF/surge"
@@ -33456,8 +33456,13 @@ _install_script_candidate() {
     # 保存可回退的中央备份；无论当前从下载目录还是快捷命令运行，都能找到。
     local backup_dir="$CFG/script-backups"
     local backup_file
-    mkdir -p "$backup_dir" || { rm -f "$tmp_file"; _err "无法创建脚本备份目录"; return 1; }
-    backup_file=$(mktemp "$backup_dir/vless-server-${VERSION}-XXXXXX.sh") || { rm -f "$tmp_file"; return 1; }
+    mkdir -p "$backup_dir" || { rm -f "$tmp_file"; _err "无法创建脚本备份目录 $backup_dir"; return 1; }
+    # BusyBox mktemp 要求模板以 XXXXXX 结尾。previous 保存实际路径。
+    backup_file=$(mktemp "$backup_dir/vless-server-${VERSION}-XXXXXX") || {
+        rm -f "$tmp_file"
+        _err "无法在 $backup_dir 创建旧脚本备份，已取消安装"
+        return 1
+    }
     if ! cp "$script_path" "$backup_file" || ! chmod 700 "$backup_file"; then
         rm -f "$tmp_file" "$backup_file"
         _err "当前脚本备份失败，已取消更新"

@@ -68,6 +68,13 @@ cp "$fixture/system-script" "$fixture/original-system"
 printf 'previous-good\n' > "$CFG/script-backups-placeholder"
 mkdir -p "$CFG/script-backups"
 cp "$CFG/script-backups-placeholder" "$CFG/script-backups/previous"
+mktemp() {
+    if [[ ${1:-} == "$CFG/script-backups"/vless-server-* ]]; then
+        # Enforce the BusyBox template rule even on runners using GNU mktemp.
+        [[ $1 == *XXXXXX && $failure != create-backup ]] || return 1
+    fi
+    command mktemp "$@"
+}
 cp() {
     local dest="${@: -1}" count=0
     if [[ "$dest" == */.vless-update-new.* ]]; then
@@ -95,13 +102,17 @@ mv() {
     fi
     command mv "$@"
 }
-for failure in stage-copy stage-mode first-publish second-publish pointer; do
+for failure in create-backup stage-copy stage-mode first-publish second-publish pointer; do
     rm -f "$fixture/copies" "$fixture/modes"
     if (perform_script_update <<< y) > "$fixture/output" 2>&1; then exit 1; fi
     cmp "$fixture/current-script" "$fixture/original-script"
     cmp "$fixture/system-script" "$fixture/original-system"
     [[ $(stat -c %a "$fixture/current-script") == 750 && $(stat -c %a "$fixture/system-script") == 700 ]]
     cmp "$CFG/script-backups/previous" "$CFG/script-backups-placeholder"
+    if [[ "$failure" == create-backup ]]; then
+        grep -Fq "无法在 $CFG/script-backups 创建旧脚本备份" "$fixture/output"
+        [[ -z $(find "$fixture" -name 'download.*' -print -quit) ]]
+    fi
     ! grep -Eq '更新成功|已同步更新系统目录脚本' "$fixture/output"
     ! find "$fixture" -maxdepth 1 -name '.vless-update-*' -print -quit | grep -q .
 done
@@ -153,4 +164,5 @@ unset -f mv
 [[ $(_extract_script_version "$fixture/current-script") == 3.7.1 && -L "$fixture/system-script" ]]
 cmp "$fixture/current-script" "$fixture/system-target"
 cmp "$(cat "$CFG/script-backups/previous")" "$fixture/original-script"
-echo 'PASS rollback preserves both targets on failure and follows the system symlink on success'
+cmp "$DB_FILE" "$fixture/original-db"
+echo 'PASS rollback also uses a BusyBox-compatible backup and preserves the database'

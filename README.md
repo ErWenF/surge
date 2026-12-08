@@ -2,7 +2,21 @@
   
 [![Telegram](https://img.shields.io/badge/Telegram-@vless__vaio-26A5E4?logo=telegram&logoColor=white)](https://t.me/vless_vaio)  
 
-**已有安装升级到 v3.7.24**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到目标版本 `v3.7.24` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.24 vless`，通过同一菜单更新。更新器会备份旧脚本，完成后重新运行 `vless`。
+**已有安装升级到 v3.7.25**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到 `v3.7.25` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.25 vless`。
+
+如果旧版在确认更新后提示 `mktemp: Invalid argument`，请退出菜单，以 root 粘贴下面的命令，再从同一菜单确认更新。这条命令只在本次运行中修正旧版的备份文件名，原更新器仍会校验下载并备份当前脚本。更新完成后直接运行 `vless`。
+
+```bash
+VLESS_SCRIPT_SOURCE_REF=v3.7.25 bash -c '
+mktemp() {
+    if [[ $# == 1 && $1 == */script-backups/vless-server-*-XXXXXX.sh ]]; then
+        set -- "${1%.sh}"
+    fi
+    command mktemp "$@"
+}
+source "$0"
+' /usr/local/bin/vless-server.sh
+```
 
 v3.7.24 修复 Xray SS2022 默认用户修改路由后提示成功、重新进入却仍显示「全局规则」的问题。遇到过这个问题的用户，更新后请在「用户管理 → 修改用户路由」中重新选择一次出口或主备组。原有单密钥客户端可继续使用。
 

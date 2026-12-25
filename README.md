@@ -2,12 +2,14 @@
   
 [![Telegram](https://img.shields.io/badge/Telegram-@vless__vaio-26A5E4?logo=telegram&logoColor=white)](https://t.me/vless_vaio)  
 
-**已有安装升级到 v3.7.25**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到 `v3.7.25` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.25 vless`。
+v3.7.26 修复证书申请误用 ZeroSSL 导致 EAB 凭据受限的问题。HTTP 和 DNS 验证均指定 Let’s Encrypt。HTTP 验证失败后，可直接在菜单中切换到 DNS 验证。
+
+**已有安装升级到 v3.7.26**。运行 `vless`，选择「检查脚本更新 → 1 检查并更新脚本」，看到 `v3.7.26` 后确认。使用预览分支的服务器可运行 `VLESS_SCRIPT_SOURCE_REF=v3.7.26 vless`。
 
 如果旧版在确认更新后提示 `mktemp: Invalid argument`，请退出菜单，以 root 粘贴下面的命令，再从同一菜单确认更新。这条命令只在本次运行中修正旧版的备份文件名，原更新器仍会校验下载并备份当前脚本。更新完成后直接运行 `vless`。
 
 ```bash
-VLESS_SCRIPT_SOURCE_REF=v3.7.25 bash -c '
+VLESS_SCRIPT_SOURCE_REF=v3.7.26 bash -c '
 mktemp() {
     if [[ $# == 1 && $1 == */script-backups/vless-server-*-XXXXXX.sh ]]; then
         set -- "${1%.sh}"

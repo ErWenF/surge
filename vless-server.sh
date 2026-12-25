@@ -54,7 +54,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.7.25"
+readonly VERSION="3.7.26"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/ErWenF/surge"
 readonly SCRIPT_REPO="ErWenF/surge"
@@ -9533,7 +9533,7 @@ ensure_acme_account_email() {
             echo "ACCOUNT_EMAIL='$ACME_DEFAULT_EMAIL'" > "$account_conf"
         fi
         
-        if ! ACCOUNT_EMAIL="$ACME_DEFAULT_EMAIL" "$acme_sh" --register-account -m "$ACME_DEFAULT_EMAIL" >/dev/null 2>&1; then
+        if ! ACCOUNT_EMAIL="$ACME_DEFAULT_EMAIL" "$acme_sh" --register-account --server letsencrypt -m "$ACME_DEFAULT_EMAIL" >/dev/null 2>&1; then
             _err "ACME 账户注册失败，请检查网络或稍后重试"
             return 1
         fi
@@ -9630,7 +9630,7 @@ _issue_cert_dns() {
     
     local reload_cmd="chmod 600 $cert_dir/server.key; chmod 644 $cert_dir/server.crt"
     
-    if "$acme_sh" --issue -d "$domain" --dns "$dns_api" --force 2>&1 | tee "$acme_dns_log" | grep -E "^\[|Verify finished|Cert success|error|Error" | sed 's/^/  /'; then
+    if "$acme_sh" --issue --server letsencrypt -d "$domain" --dns "$dns_api" --force 2>&1 | tee "$acme_dns_log" | grep -E "^\[|Verify finished|Cert success|error|Error" | sed 's/^/  /'; then
         echo ""
         _ok "证书申请成功，安装证书..."
         
@@ -9676,13 +9676,13 @@ _issue_cert_dns_manual() {
     echo ""
     
     # 获取 DNS 记录
-    local txt_record=$("$acme_sh" --issue -d "$domain" --dns --yes-I-know-dns-manual-mode-enough-go-ahead-please --force 2>&1 | sed -n "s/.*TXT value: '\([^']*\)'.*/\1/p")
+    local txt_record=$("$acme_sh" --issue --server letsencrypt -d "$domain" --dns --yes-I-know-dns-manual-mode-enough-go-ahead-please --force 2>&1 | sed -n "s/.*TXT value: '\([^']*\)'.*/\1/p")
     
     if [[ -z "$txt_record" ]]; then
         # 尝试另一种方式获取
         local acme_manual_log
         acme_manual_log=$(mktemp "${TMPDIR:-/tmp}/vless-acme-manual.XXXXXX") || return 1
-        "$acme_sh" --issue -d "$domain" --dns --yes-I-know-dns-manual-mode-enough-go-ahead-please --force 2>&1 | tee "$acme_manual_log"
+        "$acme_sh" --issue --server letsencrypt -d "$domain" --dns --yes-I-know-dns-manual-mode-enough-go-ahead-please --force 2>&1 | tee "$acme_manual_log"
         txt_record=$(sed -n "s/.*TXT value: '\([^']*\)'.*/\1/p" "$acme_manual_log" 2>/dev/null)
         rm -f "$acme_manual_log"
     fi
@@ -9710,7 +9710,7 @@ _issue_cert_dns_manual() {
     _info "验证 DNS 记录..."
     
     # 完成验证
-    if "$acme_sh" --renew -d "$domain" --yes-I-know-dns-manual-mode-enough-go-ahead-please --force 2>&1 | grep -q "Cert success"; then
+    if "$acme_sh" --renew --server letsencrypt -d "$domain" --yes-I-know-dns-manual-mode-enough-go-ahead-please --force 2>&1 | grep "Cert success" >/dev/null; then
         echo ""
         _ok "证书申请成功，安装证书..."
         
@@ -9861,7 +9861,7 @@ get_acme_cert() {
     acme_log=$(mktemp "${TMPDIR:-/tmp}/vless-acme-output.XXXXXX") || return 1
     
     # 直接执行 acme.sh，不使用 timeout（避免某些系统兼容性问题）
-    if "$acme_sh" --issue -d "$domain" --standalone --httpport 80 --force 2>&1 | tee "$acme_log" | grep -E "^\[|Verify finished|Cert success|error|Error" | sed 's/^/  /'; then
+    if "$acme_sh" --issue --server letsencrypt -d "$domain" --standalone --httpport 80 --force 2>&1 | tee "$acme_log" | grep -E "^\[|Verify finished|Cert success|error|Error" | sed 's/^/  /'; then
         echo ""
         _ok "证书申请成功，安装证书..."
         
@@ -9940,7 +9940,7 @@ get_acme_cert() {
             2)
                 # DNS 验证模式
                 _info "切换到 DNS 验证模式..."
-                get_acme_cert_dns "$domain" "$protocol"
+                _issue_cert_dns "$domain" "$cert_dir" "$protocol"
                 return $?
                 ;;
             3)
